@@ -1,0 +1,12 @@
+# Bundled Python runtime
+runtime/
+
+# Runtime user data, icon caches, and logs
+data/
+
+# Isolated debug data & Python bytecode caches
+tests/overlay-data/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
