@@ -305,6 +305,7 @@ class DesktopBackdropProvider:
         self._scene: Image.Image | None = None
         self._frosted: Image.Image | None = None
         self._version: str = ""
+        self._drag_bodies: OrderedDict[tuple[str, bool], Image.Image] = OrderedDict()
         self._custom_cache: OrderedDict[tuple[int, int, int, int], tuple[Image.Image, Image.Image, str]] = OrderedDict()
 
     def clear(self) -> None:
@@ -312,6 +313,7 @@ class DesktopBackdropProvider:
         self._scene = None
         self._frosted = None
         self._version = ""
+        self._drag_bodies.clear()
         self._custom_cache.clear()
 
     @staticmethod
@@ -334,9 +336,19 @@ class DesktopBackdropProvider:
         *,
         custom_image: Image.Image | None = None,
         wallpaper_path_override: str | None = None,
+        use_cached: bool = False,
     ) -> tuple[Image.Image, Image.Image, str]:
         sw = max(16, int(screen_w))
         sh = max(16, int(screen_h))
+
+        if (
+            use_cached
+            and custom_image is None
+            and self._scene is not None
+            and self._frosted is not None
+            and self._scene.size == (sw, sh)
+        ):
+            return self._scene, self._frosted, self._version
 
         if custom_image is not None:
             ckey = (id(custom_image), custom_image.size[0], custom_image.size[1], sw * 100000 + sh)
@@ -407,7 +419,38 @@ class DesktopBackdropProvider:
         self._scene = scene
         self._frosted = frosted
         self._version = f"{norm_path}:{mtime_ns}:{style}:{tile}:{bg_rgb}:{sw}x{sh}"
+        self._drag_bodies.clear()
         return scene, frosted, self._version
+
+    def get_drag_backdrop(
+        self,
+        screen_w: int,
+        screen_h: int,
+        *,
+        is_inbox: bool = False,
+        custom_image: Image.Image | None = None,
+        wallpaper_path_override: str | None = None,
+        use_cached: bool = True,
+    ) -> tuple[Image.Image, Image.Image, str]:
+        """获取并缓存拖动专用的全屏混合玻璃底图，避免拖动期间逐帧重算磨砂混合与注册表。"""
+        scene, frosted, ver = self.get_screen_backdrop(
+            screen_w,
+            screen_h,
+            custom_image=custom_image,
+            wallpaper_path_override=wallpaper_path_override,
+            use_cached=use_cached,
+        )
+        dkey = (ver, bool(is_inbox))
+        cached = self._drag_bodies.get(dkey)
+        if cached is not None:
+            self._drag_bodies.move_to_end(dkey)
+            return scene, cached, ver
+        clear_weight = 0.32 if is_inbox else 0.38
+        drag_body = _make_tinted_edge_image(Image.blend(frosted, scene, clear_weight))
+        self._drag_bodies[dkey] = drag_body
+        while len(self._drag_bodies) > 4:
+            self._drag_bodies.popitem(last=False)
+        return scene, drag_body, ver
 
 
 def _build_panel_axes(length: int, lip: float) -> list[float]:
@@ -619,14 +662,25 @@ def _build_panel_lut(
     crisp_rim.putalpha(rim_alpha)
     rim_overlay = Image.alpha_composite(rim_overlay, crisp_rim)
 
+    edge_clarity_mask = t_mask.point(lambda p: int(p * 0.44))
+    shade_rgb = Image.merge("RGB", (shade_mul, shade_mul, shade_mul))
+    drag_veil = Image.new("RGBA", (pw, ph), (244, 249, 255, 58) if dark_ink else (190, 218, 245, 28))
+    drag_overlay = Image.alpha_composite(drag_veil, rim_overlay)
+    drag_overlay_rgb = drag_overlay.convert("RGB")
+    drag_overlay_a = drag_overlay.getchannel("A")
+
     return {
         "pad": pad,
         "lip_h": lip_h,
         "travel": travel,
         "mesh_quads": mesh_quads,
         "t_mask": t_mask,
+        "edge_clarity_mask": edge_clarity_mask,
         "shade_mul": shade_mul,
+        "shade_rgb": shade_rgb,
         "rim_overlay": rim_overlay,
+        "drag_overlay_rgb": drag_overlay_rgb,
+        "drag_overlay_a": drag_overlay_a,
         "aa_mask": aa_mask,
         "hard_alpha": hard_alpha,
     }
@@ -710,6 +764,7 @@ class LiquidGlassRenderer:
         self._lut_cache.clear()
         self._pinned_refs.clear()
         self.backdrop.clear()
+        clear_transparent_glass_shell_cache()
 
     def pin(self, photo: ImageTk.PhotoImage | None) -> None:
         if photo is not None:
@@ -773,7 +828,8 @@ class LiquidGlassRenderer:
         pad = lut["pad"]
         mesh_quads = lut["mesh_quads"]
         t_mask = lut["t_mask"]
-        shade_mul = lut["shade_mul"]
+        edge_clarity_mask = lut["edge_clarity_mask"]
+        shade_rgb = lut["shade_rgb"]
         rim_overlay = lut["rim_overlay"]
         aa_mask = lut["aa_mask"]
         hard_alpha = lut["hard_alpha"]
@@ -792,7 +848,6 @@ class LiquidGlassRenderer:
         refracted_clear = scene_patch.transform((pw, ph), _TRANSFORM_MESH, mesh_quads, resample=_RESAMPLE_BILINEAR)
 
         # 边缘厚度带稍微透出更多清晰折射细节，凸显液态曲面弯折感
-        edge_clarity_mask = t_mask.point(lambda p: int(p * 0.44))
         glass_rgb = Image.composite(refracted_clear, refracted_body, edge_clarity_mask)
 
         # 边缘棱镜微色散（仅厚度带，中心零重影）
@@ -826,7 +881,6 @@ class LiquidGlassRenderer:
                 pass
 
         # 卷边内侧厚度微暗带（1 - 0.13 * t^2）
-        shade_rgb = Image.merge("RGB", (shade_mul, shade_mul, shade_mul))
         glass_rgb = ImageChops.multiply(glass_rgb, shade_rgb)
 
         # 叠加方向性菲涅尔高光、弯月面光带与斜掠反光
@@ -925,3 +979,305 @@ class LiquidGlassRenderer:
             old_key, _ = self._photo_cache.popitem(last=False)
             self._photo_tks.pop(old_key, None)
         return entry
+
+    def render_fast(
+        self,
+        screen_x: float,
+        screen_y: float,
+        width: float,
+        height: float,
+        *,
+        scale: float = 1.0,
+        radius: float = 22.0,
+        screen_size: tuple[int, int] = (1920, 1080),
+        dark_ink: bool = False,
+        wallpaper_path_override: str | None = None,
+        is_inbox: bool = False,
+        premultiply_backdrop: bool = True,
+        master: Any = None,
+    ) -> ImageTk.PhotoImage | None:
+        """拖动极速渲染通道：复用全屏混合底图与 LUT 预合成罩层，不写入主 LRU 缓存。"""
+        sc = max(0.5, min(4.0, float(scale)))
+        pw = max(16, int(round(float(width) * sc)))
+        ph = max(16, int(round(float(height) * sc)))
+        rad_px = max(0, min(int(round(float(radius) * sc)), pw // 2, ph // 2))
+        sx = int(round(float(screen_x)))
+        sy = int(round(float(screen_y)))
+
+        scene_bg, drag_body, _ver = self.backdrop.get_drag_backdrop(
+            screen_size[0],
+            screen_size[1],
+            is_inbox=is_inbox,
+            wallpaper_path_override=wallpaper_path_override,
+            use_cached=True,
+        )
+        lut = self._get_lut(pw, ph, rad_px, sc, bool(dark_ink))
+        raw_crop = _crop_padded_backdrop(scene_bg, sx, sy, pw, ph, 0)
+        body_crop = _crop_padded_backdrop(drag_body, sx, sy, pw, ph, 0)
+        glass_rgb = Image.composite(lut["drag_overlay_rgb"], body_crop, lut["drag_overlay_a"])
+        if premultiply_backdrop:
+            merged_rgb = Image.composite(glass_rgb, raw_crop, lut["aa_mask"])
+            out = merged_rgb.convert("RGBA")
+            out.putalpha(lut["hard_alpha"])
+        else:
+            out = glass_rgb.convert("RGBA")
+            out.putalpha(lut["aa_mask"])
+        try:
+            return ImageTk.PhotoImage(out, master=master) if master is not None else ImageTk.PhotoImage(out)
+        except Exception:
+            return None
+
+
+_SHELL_LUT_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_SHELL_BGRA_CACHE: OrderedDict[tuple[Any, ...], tuple[bytes, int, int]] = OrderedDict()
+_SHELL_PIL_CACHE: OrderedDict[tuple[Any, ...], Image.Image] = OrderedDict()
+
+
+def clear_transparent_glass_shell_cache() -> None:
+    """清空真半透明液态玻璃外壳贴图与 LUT 缓存。"""
+    _SHELL_BGRA_CACHE.clear()
+    _SHELL_PIL_CACHE.clear()
+    _SHELL_LUT_CACHE.clear()
+
+
+def _get_shell_lut(pw: int, ph: int, rad_px: int, scale: float) -> dict[str, Any]:
+    sc_q = round(max(0.5, min(4.0, float(scale))), 2)
+    key = (pw, ph, rad_px, sc_q)
+    cached = _SHELL_LUT_CACHE.get(key)
+    if cached is not None:
+        _SHELL_LUT_CACHE.move_to_end(key)
+        return cached
+    lut = _build_panel_lut(pw, ph, rad_px, sc_q, False)
+    _SHELL_LUT_CACHE[key] = lut
+    while len(_SHELL_LUT_CACHE) > 48:
+        _SHELL_LUT_CACHE.popitem(last=False)
+    return lut
+
+
+def _mix_rgb_tuple(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    u = _clamp(float(t), 0.0, 1.0)
+    return (
+        int(round(a[0] * (1.0 - u) + b[0] * u)),
+        int(round(a[1] * (1.0 - u) + b[1] * u)),
+        int(round(a[2] * (1.0 - u) + b[2] * u)),
+    )
+
+
+def _vertical_gradient_rgba(
+    pw: int,
+    ph: int,
+    top_rgba: tuple[int, int, int, int],
+    bot_rgba: tuple[int, int, int, int],
+) -> Image.Image:
+    strip = bytearray(ph * 4)
+    denom = max(1, ph - 1)
+    for y in range(ph):
+        t = y / denom
+        off = y * 4
+        strip[off] = int(round(top_rgba[0] * (1.0 - t) + bot_rgba[0] * t))
+        strip[off + 1] = int(round(top_rgba[1] * (1.0 - t) + bot_rgba[1] * t))
+        strip[off + 2] = int(round(top_rgba[2] * (1.0 - t) + bot_rgba[2] * t))
+        strip[off + 3] = int(round(top_rgba[3] * (1.0 - t) + bot_rgba[3] * t))
+    col = Image.frombytes("RGBA", (1, ph), bytes(strip))
+    return col.resize((pw, ph), _RESAMPLE_BILINEAR)
+
+
+def build_transparent_glass_shell_pil(
+    pw: int,
+    ph: int,
+    rad_px: int,
+    *,
+    scale: float = 1.0,
+    opacity_percent: int = 32,
+    is_liquid_glass: bool = True,
+    hovered: bool = False,
+    hot: bool = False,
+    fill_rgb: tuple[int, int, int] = (236, 245, 255),
+    accent_rgb: tuple[int, int, int] = (45, 106, 142),
+    border_rgb: tuple[int, int, int] = (200, 218, 232),
+    badge_rgb: tuple[int, int, int] | None = None,
+) -> Image.Image:
+    """生成带真 Alpha 通道的青音 3.0 液态水晶玻璃外壳或半透明圆角底板（输入为物理像素）。"""
+    w = max(16, int(round(pw)))
+    h = max(16, int(round(ph)))
+    rad = max(0, min(int(round(rad_px)), w // 2, h // 2))
+    sc_q = round(max(0.5, min(4.0, float(scale))), 2)
+    op = max(10, min(100, int(opacity_percent)))
+    b_rgb = tuple(int(c) for c in badge_rgb) if badge_rgb else None
+    key = (
+        w,
+        h,
+        rad,
+        sc_q,
+        op,
+        bool(is_liquid_glass),
+        bool(hovered),
+        bool(hot),
+        tuple(int(c) for c in fill_rgb),
+        tuple(int(c) for c in accent_rgb),
+        tuple(int(c) for c in border_rgb),
+        b_rgb,
+    )
+    cached = _SHELL_PIL_CACHE.get(key)
+    if cached is not None:
+        _SHELL_PIL_CACHE.move_to_end(key)
+        return cached
+
+    base_a = max(14, min(238, int(round(op / 100.0 * 255.0))))
+
+    if is_liquid_glass:
+        lut = _get_shell_lut(w, h, rad, sc_q)
+        t_mask = lut["t_mask"]
+        shade_mul = lut["shade_mul"]
+        rim_overlay = lut["rim_overlay"]
+        aa_mask = lut["aa_mask"]
+
+        # 1. 中心高通透冰晶水体渐变（确保背后桌面/动态壁纸清晰透出）
+        top_rgb = _mix_rgb_tuple((236, 246, 255), b_rgb, 0.05) if b_rgb else (236, 246, 255)
+        bot_rgb = _mix_rgb_tuple((188, 220, 248), b_rgb, 0.08) if b_rgb else (188, 220, 248)
+        if hovered or hot:
+            top_rgb = _mix_rgb_tuple(top_rgb, (255, 255, 255), 0.16)
+            bot_rgb = _mix_rgb_tuple(bot_rgb, accent_rgb, 0.12)
+        top_a = min(235, base_a + (18 if (hovered or hot) else 8))
+        bot_a = max(14, base_a - 6)
+        body = _vertical_gradient_rgba(w, h, (*top_rgb, top_a), (*bot_rgb, bot_a))
+
+        # 2. 卷边厚玻璃折射带 + 厚度立体暗槽（基于青音 t_mask 与 shade_mul）
+        edge_rgb = _mix_rgb_tuple((168, 206, 244), b_rgb, 0.06) if b_rgb else (168, 206, 244)
+        edge_a = min(228, base_a + 78)
+        edge_layer = Image.new("RGBA", (w, h), (*edge_rgb, edge_a))
+        edge_weight = t_mask.point(lambda p: int(p * 0.78))
+        shell = Image.composite(edge_layer, body, edge_weight)
+
+        # 卷边棱镜微色散边缘光：左上冰青亮偏、右下冷蓝回光
+        shift = max(1, int(round(1.5 * sc_q)))
+        disp_hi = ImageChops.offset(t_mask, -shift, -shift).point(lambda p: int(p * 0.42))
+        disp_lo = ImageChops.offset(t_mask, shift, shift).point(lambda p: int(p * 0.36))
+        shell = Image.composite(Image.new("RGBA", (w, h), (225, 245, 255, min(235, base_a + 96))), shell, disp_hi)
+        shell = Image.composite(Image.new("RGBA", (w, h), (150, 198, 255, min(225, base_a + 82))), shell, disp_lo)
+
+        # 卷边厚度内暗槽乘入 RGB 通道
+        shell_rgb = ImageChops.multiply(shell.convert("RGB"), Image.merge("RGB", (shade_mul, shade_mul, shade_mul)))
+        shell_a = shell.getchannel("A")
+        shell = shell_rgb.convert("RGBA")
+        shell.putalpha(shell_a)
+
+        # 3. 顶部斜掠柔和玻璃面反光（顶 32% 高度平滑淡出）
+        gloss_h = max(16, min(int(round(h * 0.34)), int(round(96 * sc_q))))
+        gloss = _vertical_gradient_rgba(
+            w,
+            gloss_h,
+            (255, 255, 255, min(110, int(round(36 + op * 0.55)))),
+            (255, 255, 255, 0),
+        )
+        gloss_full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        gloss_full.paste(gloss, (0, 0))
+        shell = Image.alpha_composite(shell, gloss_full)
+
+        # 4. 叠加青音 3.0 完整方向性菲涅尔双层高光 + 弯月面反光弧（适度提振透底可见度）
+        rim_boost = rim_overlay.copy()
+        rim_boost.putalpha(rim_boost.getchannel("A").point(lambda a: min(255, int(round(a * 1.18)))))
+        shell = Image.alpha_composite(shell, rim_boost)
+
+        if hot or hovered:
+            halo = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            hd = ImageDraw.Draw(halo)
+            sw_px = max(1, int(round((1.8 if hot else 1.2) * sc_q)))
+            inset = max(0, sw_px // 2)
+            hd.rounded_rectangle(
+                (inset, inset, w - 1 - inset, h - 1 - inset),
+                radius=max(0, rad - inset),
+                outline=(*accent_rgb, 210 if hot else 145),
+                width=sw_px,
+            )
+            shell = Image.alpha_composite(shell, halo)
+
+        # 5. 4x 超采样抗锯齿圆角裁切（盒外 alpha=0 保证鼠标穿透，盒内 >=14 保证不穿透）
+        final_a = ImageChops.multiply(shell.getchannel("A"), aa_mask)
+        shell.putalpha(final_a)
+    else:
+        aa_mask = _build_rounded_mask(w, h, rad)
+        tint_rgb = _mix_rgb_tuple(fill_rgb, accent_rgb, 0.10) if hot else tuple(int(c) for c in fill_rgb)
+        shell = Image.new("RGBA", (w, h), (*tint_rgb, base_a))
+        edge_rgb = accent_rgb if (hovered or hot) else border_rgb
+        edge_a = min(242, base_a + 54)
+        ed = ImageDraw.Draw(shell)
+        sw_px = max(1, int(round((1.8 if hot else 1.2) * sc_q)))
+        inset = max(0, sw_px // 2)
+        ed.rounded_rectangle(
+            (inset, inset, w - 1 - inset, h - 1 - inset),
+            radius=max(0, rad - inset),
+            outline=(*edge_rgb, edge_a),
+            width=sw_px,
+        )
+        final_a = ImageChops.multiply(shell.getchannel("A"), aa_mask)
+        shell.putalpha(final_a)
+
+    _SHELL_PIL_CACHE[key] = shell
+    while len(_SHELL_PIL_CACHE) > 64:
+        _SHELL_PIL_CACHE.popitem(last=False)
+    return shell
+
+
+def build_transparent_glass_shell_bgra(
+    pw: int,
+    ph: int,
+    rad_px: int,
+    *,
+    scale: float = 1.0,
+    opacity_percent: int = 32,
+    is_liquid_glass: bool = True,
+    hovered: bool = False,
+    hot: bool = False,
+    fill_rgb: tuple[int, int, int] = (236, 245, 255),
+    accent_rgb: tuple[int, int, int] = (45, 106, 142),
+    border_rgb: tuple[int, int, int] = (200, 218, 232),
+    badge_rgb: tuple[int, int, int] | None = None,
+) -> tuple[bytes, int, int]:
+    """返回 Windows UpdateLayeredWindow (AC_SRC_ALPHA) 所需的预乘 BGRA 字节串与物理宽高。"""
+    w = max(16, int(round(pw)))
+    h = max(16, int(round(ph)))
+    rad = max(0, min(int(round(rad_px)), w // 2, h // 2))
+    sc_q = round(max(0.5, min(4.0, float(scale))), 2)
+    op = max(10, min(100, int(opacity_percent)))
+    b_rgb = tuple(int(c) for c in badge_rgb) if badge_rgb else None
+    key = (
+        w,
+        h,
+        rad,
+        sc_q,
+        op,
+        bool(is_liquid_glass),
+        bool(hovered),
+        bool(hot),
+        tuple(int(c) for c in fill_rgb),
+        tuple(int(c) for c in accent_rgb),
+        tuple(int(c) for c in border_rgb),
+        b_rgb,
+    )
+    cached = _SHELL_BGRA_CACHE.get(key)
+    if cached is not None:
+        _SHELL_BGRA_CACHE.move_to_end(key)
+        return cached
+
+    pil_img = build_transparent_glass_shell_pil(
+        w,
+        h,
+        rad,
+        scale=sc_q,
+        opacity_percent=op,
+        is_liquid_glass=is_liquid_glass,
+        hovered=hovered,
+        hot=hot,
+        fill_rgb=fill_rgb,
+        accent_rgb=accent_rgb,
+        border_rgb=border_rgb,
+        badge_rgb=b_rgb,
+    )
+    # 注意必须用小写 'BGRa'（预乘 Alpha），才能匹配 UpdateLayeredWindow AC_SRC_ALPHA 无白晕
+    bgra = pil_img.tobytes("raw", "BGRa")
+    entry = (bgra, w, h)
+    _SHELL_BGRA_CACHE[key] = entry
+    while len(_SHELL_BGRA_CACHE) > 64:
+        _SHELL_BGRA_CACHE.popitem(last=False)
+    return entry

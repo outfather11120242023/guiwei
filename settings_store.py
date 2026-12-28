@@ -47,7 +47,7 @@ SETTINGS_SECTIONS = (
         "key": "interaction",
         "label": "操作",
         "kicker": "INTERACTION",
-        "subtitle": "自定义四角吸附灵敏度、「归」印双击行为、滚轮步长与桌面图标接管。",
+        "subtitle": "自定义收纳盒样式、四角吸附灵敏度、「归」印双击行为、滚轮步长与桌面图标接管。",
     },
     {
         "key": "ai",
@@ -144,6 +144,14 @@ THEME_PRESETS = {
     },
 }
 
+LIQUID_GLASS_DEFAULT_OPACITY = 32
+
+BOX_STYLE_OPTIONS = (
+    ("normal", "普通收纳盒"),
+    ("wheel", "滚轮收纳盒"),
+    ("fan", "扇形收纳盒"),
+)
+
 AUDIO_BAR_COLOR_PRESETS = {
     "cinnabar": {"label": "朱砂红", "color": "#c6502f"},
     "ink": {"label": "松烟墨", "color": "#27261f"},
@@ -199,13 +207,15 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
             "width": 1,                # 1..4
             "color_mode": "theme",     # theme | custom
             "custom_color": "#d7ccb8",
+            "flow_glow": False,
         },
         "box_color": {
-            "preset": "xuanzhi",       # xuanzhi | celadon | frost | ink_mist | custom
+            "preset": "xuanzhi",       # xuanzhi | celadon | frost | ink_mist | liquid_glass | custom
             "card_bg": "#fffdf8",
             "inbox_bg": "#f8f2e7",
             "accent_color": "#c6502f",
             "preserve_box_badges": True,
+            "opacity_percent": 100,    # 10..100（100 为不透明；液体玻璃默认 32）
         },
         "box_motion": {
             "enabled": True,
@@ -232,11 +242,13 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     },
     "pet": {
         "enabled": False,
-        "style": "cinnabar_cat",       # cinnabar_cat | ink_mochi | paper_crane
+        "style": "xiaolu",             # xiaolu | cinnabar_cat | ink_mochi | paper_crane
         "scale_percent": 100,          # 80..150
         "dock_position": "bottom_right",  # bottom_right | bottom_left | free
         "hide_on_fullscreen": True,
         "interactive": True,
+        "always_on_top": False,
+        "music_reactive": True,
     },
     "audio": {
         "enabled": True,
@@ -247,6 +259,7 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     },
     "audio_bar": {
         "enabled": False,
+        "sound_ripple_enabled": True,
         "style": "bars",               # bars | wave | dots
         "position": "bottom",          # bottom | top | left | right
         "bar_count": 28,               # 12..64
@@ -257,6 +270,7 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
         "opacity_percent": 82,         # 20..100
     },
     "interaction": {
+        "box_style": "normal",        # normal | wheel | fan
         "corner_snap": True,
         "snap_threshold": 48,          # 24..80
         "double_click_settings": True,
@@ -280,6 +294,7 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     },
     "clipboard": {
         "enabled": True,
+        "desktop_box_enabled": True,
         "max_history": 60,             # 20..200
         "ignore_sensitive": True,
         "cache_images": True,
@@ -292,6 +307,7 @@ DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
         "language": "zh_CN",           # zh_CN | en_US
         "backup_interval_days": 7,     # 1..30
         "telemetry_opt_in": False,
+        "settings_ui_theme": "night",  # night | day
     },
 }
 
@@ -309,23 +325,26 @@ _ENUMS: dict[tuple[str, ...], tuple[Any, ...]] = {
     ("wallpaper", "blur_level"): ("none", "soft", "medium"),
     ("wallpaper", "source_mode"): ("image", "wallpaper_engine"),
     ("wallpaper", "target_monitor"): ("primary", "0", "1", "all"),
-    ("pet", "style"): ("cinnabar_cat", "ink_mochi", "paper_crane"),
+    ("pet", "style"): ("xiaolu", "cinnabar_cat", "ink_mochi", "paper_crane"),
     ("pet", "dock_position"): ("bottom_right", "bottom_left", "free"),
     ("audio_bar", "style"): ("bars", "wave", "dots"),
     ("audio_bar", "position"): ("bottom", "top", "left", "right"),
     ("audio_bar", "color_mode"): ("cinnabar", "ink", "celadon", "custom"),
+    ("interaction", "box_style"): ("normal", "wheel", "fan"),
     ("ai", "provider"): ("local", "openai", "deepseek", "custom"),
     ("ai", "suggestion_mode"): ("conservative", "balanced", "proactive"),
     ("popup", "toast_duration_ms"): (3000, 6800, 10000),
     ("popup", "toast_position"): ("bottom_center", "bottom_right", "top_center"),
     ("clipboard", "hotkey"): ("Ctrl+Shift+V", "Alt+V", "Ctrl+Alt+C"),
     ("general", "language"): ("zh_CN", "en_US"),
+    ("general", "settings_ui_theme"): ("night", "day"),
 }
 
 _INT_RANGES: dict[tuple[str, ...], tuple[int, int]] = {
     ("appearance", "box_wallpaper", "opacity_percent"): (15, 100),
     ("appearance", "box_wallpaper", "scrim_opacity"): (0, 85),
     ("appearance", "box_border", "width"): (1, 4),
+    ("appearance", "box_color", "opacity_percent"): (10, 100),
     ("wallpaper", "dim_percent"): (0, 80),
     ("pet", "scale_percent"): (80, 150),
     ("audio", "master_volume"): (0, 100),
@@ -494,6 +513,9 @@ def _sync_appearance_theme_and_colors(app_out: dict[str, Any], raw_app: Any) -> 
     box_color["preset"] = effective_preset
     if effective_preset in THEME_PRESETS:
         _apply_preset_colors(box_color, effective_preset)
+    has_opacity = bool(has_box_color and "opacity_percent" in raw_box_color)
+    if not has_opacity and effective_preset == "liquid_glass":
+        box_color["opacity_percent"] = LIQUID_GLASS_DEFAULT_OPACITY
 
 
 def normalize_appearance_subsection(sub_key: str, raw_sub: Any) -> dict[str, Any]:
@@ -506,6 +528,9 @@ def normalize_appearance_subsection(sub_key: str, raw_sub: Any) -> dict[str, Any
         preset = clean["preset"]
         if preset in THEME_PRESETS:
             _apply_preset_colors(clean, preset)
+        has_opacity = isinstance(raw_sub, dict) and "opacity_percent" in raw_sub
+        if not has_opacity and preset == "liquid_glass":
+            clean["opacity_percent"] = LIQUID_GLASS_DEFAULT_OPACITY
     return clean
 
 
@@ -545,6 +570,7 @@ def resolve_appearance_palette(settings: dict[str, Any] | None) -> dict[str, Any
         "border_color": border_color,
         "theme_border": theme_border,
         "preserve_box_badges": bool(box_color["preserve_box_badges"]),
+        "opacity_percent": int(box_color.get("opacity_percent", 100)),
     }
 
 

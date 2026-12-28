@@ -26,6 +26,7 @@ GWL_EXSTYLE = -20
 GWLP_HWNDPARENT = -8
 
 WS_CHILD = 0x40000000
+WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
@@ -222,14 +223,21 @@ def plan_overlay_zorder(
     overlay_iconic: bool = False,
     *,
     raise_to_top: bool = False,
+    anchor_below_hwnd: int = 0,
+    desktop_sub_hwnds: Sequence[int] = (),
 ) -> dict:
     """根据当前顶层窗口 Z-order（从顶到底），规划透明画布的恢复与置底/前置动作。
 
     默认目标位置：严格紧贴在 desktop_host（承载 SHELLDLL_DefView 的 Progman/WorkerW）
     的正上方一层，从而既处于所有普通应用窗口之下，又在点击「显示桌面」桌面宿主被
     提升时始终浮在桌面之上不被盖住。
-    当 raise_to_top=True（例如焦点在「归位 · 设置」窗口时），将非置顶透明画布放到
-    HWND_TOP（即所有普通软件之上、置顶设置窗口正下方），便于实时预览桌面收纳盒。
+    当提供 desktop_sub_hwnds（如玻璃底窗、倾斜命中垫等位于画布与桌面宿主之间的
+    同属桌面底层窗口）时，允许它们夹在 overlay_hwnd 与 desktop_host 之间，
+    避免周期维护时互抢 Z 序。
+    当 raise_to_top=True（仅保留兼容，直接调用方按需指定）：
+    - 若提供有效的 anchor_below_hwnd 且其在 z_order_hwnds 中，将画布锚定在
+      anchor_below_hwnd 正下方；
+    - 否则放到 HWND_TOP。
     """
     need_show = (not overlay_visible) or overlay_iconic
     show_cmd = SW_SHOWNOACTIVATE
@@ -243,7 +251,35 @@ def plan_overlay_zorder(
             "reason": "no_overlay_hwnd",
         }
 
+    z_list = list(z_order_hwnds)
+    try:
+        idx_ov = z_list.index(overlay_hwnd)
+    except ValueError:
+        idx_ov = -1
+
     if raise_to_top:
+        anchor = int(anchor_below_hwnd or 0)
+        if anchor > 0 and anchor != overlay_hwnd:
+            try:
+                idx_anchor = z_list.index(anchor)
+            except ValueError:
+                idx_anchor = -1
+            if idx_anchor != -1:
+                if idx_ov != -1 and idx_ov == idx_anchor + 1:
+                    return {
+                        "need_show": need_show,
+                        "show_cmd": show_cmd,
+                        "need_reposition": False,
+                        "insert_after": None,
+                        "reason": "already_below_focused_modal",
+                    }
+                return {
+                    "need_show": need_show,
+                    "show_cmd": show_cmd,
+                    "need_reposition": True,
+                    "insert_after": anchor,
+                    "reason": "raise_below_focused_modal",
+                }
         return {
             "need_show": need_show,
             "show_cmd": show_cmd,
@@ -277,21 +313,29 @@ def plan_overlay_zorder(
     except ValueError:
         idx_ov = -1
 
-    # 已经紧贴在 desktop_host 正上方，无需移动
-    if idx_ov != -1 and idx_ov == idx_host - 1:
-        return {
-            "need_show": need_show,
-            "show_cmd": show_cmd,
-            "need_reposition": False,
-            "insert_after": None,
-            "reason": "already_above_desktop_host",
-        }
+    sub_set = {
+        int(h)
+        for h in desktop_sub_hwnds
+        if h and int(h) not in (int(overlay_hwnd), int(desktop_host or 0))
+    }
 
-    # 寻找 desktop_host 正上方的参考窗口（排除 overlay 自身）
+    # 已经在 desktop_host 上方，且与 desktop_host 之间仅存在自有底层同伴窗时，无需挪动
+    if idx_ov != -1 and idx_ov < idx_host:
+        between = [h for h in z_list[idx_ov + 1 : idx_host] if h and int(h) != int(overlay_hwnd)]
+        if all(int(h) in sub_set for h in between):
+            return {
+                "need_show": need_show,
+                "show_cmd": show_cmd,
+                "need_reposition": False,
+                "insert_after": None,
+                "reason": "already_above_desktop_host",
+            }
+
+    # 寻找 desktop_host 正上方的参考窗口（排除 overlay 自身及自有底层同伴窗）
     prev_hwnd = None
     for idx in range(idx_host - 1, -1, -1):
         cand = z_order_hwnds[idx]
-        if cand and cand != overlay_hwnd:
+        if cand and int(cand) != int(overlay_hwnd) and int(cand) not in sub_set:
             prev_hwnd = cand
             break
 
@@ -308,6 +352,107 @@ def plan_overlay_zorder(
         "insert_after": insert_after,
         "reason": reason,
     }
+
+
+def resolve_desktop_layer_insert_after(
+    anchor_hwnd: int,
+    self_hwnd: int,
+    *,
+    get_window: Callable[[int, int], int],
+    get_exstyle: Callable[[int], int],
+    skip_hwnds: Iterable[int] = (),
+    ceiling_hwnds: Iterable[int] = (),
+    is_window: Optional[Callable[[int], bool]] = None,
+) -> Optional[int]:
+    """为桌面附属浮层计算安全的 SetWindowPos(insert_after) 锚点。
+
+    规则：
+    1. 提前解析 valid_ceilings（有效非置顶天花板窗，如设置面板/弹窗）及其沿 GW_HWNDNEXT
+       最靠下的 lowest_ceiling。
+    2. 从 anchor_hwnd 沿 GW_HWNDPREV 向上查找第一个非 WS_EX_TOPMOST、且不在 skip 集合中的窗口；
+       若找到候选窗口 cand，且 valid_ceilings 非空，则检查 cand 是否位于任一天花板窗口之上；
+       一旦发现 cand 位于天花板之上，强制返回 lowest_ceiling，确保绝不越顶覆盖设置面板。
+    3. 若向上全为置顶窗口导致找不到非置顶候选窗口，也返回 lowest_ceiling（无有效天花板时返回 None）。
+    """
+    anchor = int(anchor_hwnd or 0)
+    self_h = int(self_hwnd or 0)
+    if not anchor or not self_h:
+        return None
+
+    skip_set = {int(h) for h in skip_hwnds if h}
+    skip_set.add(self_h)
+
+    valid_ceilings: list[int] = []
+    for cand_c in ceiling_hwnds:
+        ch = int(cand_c or 0)
+        if not ch or ch in skip_set or ch == anchor:
+            continue
+        if is_window is not None:
+            try:
+                if not is_window(ch):
+                    continue
+            except Exception:
+                continue
+        try:
+            if int(get_exstyle(ch) or 0) & WS_EX_TOPMOST:
+                continue
+        except Exception:
+            pass
+        if ch not in valid_ceilings:
+            valid_ceilings.append(ch)
+
+    ceiling_set = set(valid_ceilings)
+    lowest_ceiling: Optional[int] = None
+    if len(valid_ceilings) == 1:
+        lowest_ceiling = valid_ceilings[0]
+    elif len(valid_ceilings) > 1:
+        best = valid_ceilings[0]
+        probe = best
+        seen_next = {probe}
+        n_steps = 0
+        while probe and n_steps < 256:
+            n_steps += 1
+            nxt = int(get_window(probe, GW_HWNDNEXT) or 0)
+            if not nxt or nxt in seen_next:
+                break
+            seen_next.add(nxt)
+            if nxt in ceiling_set:
+                best = nxt
+            probe = nxt
+        lowest_ceiling = best
+
+    seen = {anchor}
+    cur = int(get_window(anchor, GW_HWNDPREV) or 0)
+    steps = 0
+    while cur and steps < 256:
+        steps += 1
+        if cur not in skip_set:
+            try:
+                ex = int(get_exstyle(cur) or 0)
+            except Exception:
+                ex = 0
+            if not (ex & WS_EX_TOPMOST):
+                cand = int(cur)
+                if valid_ceilings and cand != lowest_ceiling:
+                    probe_c = cand
+                    seen_c = {probe_c}
+                    c_steps = 0
+                    while probe_c and c_steps < 256:
+                        c_steps += 1
+                        nxt_c = int(get_window(probe_c, GW_HWNDNEXT) or 0)
+                        if not nxt_c or nxt_c in seen_c:
+                            break
+                        seen_c.add(nxt_c)
+                        if nxt_c in ceiling_set:
+                            return lowest_ceiling
+                        probe_c = nxt_c
+                return cand
+        if cur in seen:
+            break
+        seen.add(cur)
+        cur = int(get_window(cur, GW_HWNDPREV) or 0)
+
+    return lowest_ceiling
 
 
 # ---------- Win32 API 后端实现 ----------
@@ -730,7 +875,13 @@ class DesktopOverlayController:
         self.ensure_visible()
         return self._attached
 
-    def ensure_visible(self, *, raise_to_top: bool = False) -> dict:
+    def ensure_visible(
+        self,
+        *,
+        raise_to_top: bool = False,
+        anchor_below_hwnd: int = 0,
+        desktop_sub_hwnds: Sequence[int] = (),
+    ) -> dict:
         if not self.overlay_hwnd or self.backend is None:
             return {"ok": False, "reason": "no_overlay_or_backend"}
         if not self.backend.is_window(self.overlay_hwnd):
@@ -758,6 +909,8 @@ class DesktopOverlayController:
             overlay_visible=visible,
             overlay_iconic=iconic,
             raise_to_top=raise_to_top,
+            anchor_below_hwnd=int(anchor_below_hwnd or 0),
+            desktop_sub_hwnds=desktop_sub_hwnds,
         )
 
         if plan["need_show"]:
@@ -966,11 +1119,17 @@ def ensure_overlay_visible(
     controller: Optional[DesktopOverlayController],
     *,
     raise_to_top: bool = False,
+    anchor_below_hwnd: int = 0,
+    desktop_sub_hwnds: Sequence[int] = (),
 ) -> dict:
-    """周期维护透明收纳盒画布可见性与正确层级（设置窗聚焦时可浮到普通窗口之上）。"""
+    """周期维护透明收纳盒画布可见性与桌面层 Z 序。"""
     if controller is None:
         return {"ok": False, "reason": "no_controller"}
-    return controller.ensure_visible(raise_to_top=raise_to_top)
+    return controller.ensure_visible(
+        raise_to_top=raise_to_top,
+        anchor_below_hwnd=anchor_below_hwnd,
+        desktop_sub_hwnds=desktop_sub_hwnds,
+    )
 
 
 def detach_overlay(controller: Optional[DesktopOverlayController]) -> None:

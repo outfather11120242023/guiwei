@@ -549,6 +549,9 @@ class BoxStyleSpec:
     motion_speed: str
     is_liquid_glass: bool = False
     text_shadow_color: str | None = None
+    opacity_percent: int = 100
+    use_real_transparency: bool = False
+    border_flow_glow: bool = False
 
 
 def _effective_surface_luminance(
@@ -579,6 +582,7 @@ def resolve_box_style(
     hovered: bool = False,
     wallpaper_active: bool | None = None,
     surface_luminance: float | None = None,
+    real_transparency_available: bool = False,
 ) -> BoxStyleSpec:
     """从 settings 解析收纳盒全局底色、强调色、圆角留白与边框，并保留各盒子独立徽章色。"""
     norm = normalize_settings(settings) if isinstance(settings, dict) else default_settings()
@@ -643,6 +647,7 @@ def resolve_box_style(
     hover_border_color = blend(accent_color, base_border_color, 0.65)
     if hover_border_color == base_border_color:
         hover_border_color = accent_color
+    border_flow_glow = bool(border_cfg.get("flow_glow", False))
 
     wp_enabled = bool(wp_cfg.get("enabled", False))
     wp_path = str(wp_cfg.get("image_path") or "").strip()
@@ -656,7 +661,31 @@ def resolve_box_style(
     else:
         eff_wp_active = bool(wallpaper_active) and not is_inbox
 
-    if is_liquid_glass:
+    opacity_percent = max(10, min(100, int(palette.get("opacity_percent", 100))))
+    use_real_transparency = bool(real_transparency_available and not eff_wp_active and opacity_percent < 100)
+
+    if use_real_transparency and surface_luminance is None:
+        if is_liquid_glass or opacity_percent <= 55:
+            text_color = "#f6f9ff"
+            subtext_color = "#e1ebf7"
+            muted_color = "#cfdceb"
+            text_shadow_color = "#182436"
+            pill_bg = blend("#ffffff", "#1c2c42", 0.22)
+            pill_outline = blend("#ffffff", "#4a6585", 0.45)
+            empty_fill = blend("#ffffff", "#182538", 0.14)
+            empty_outline = blend("#ffffff", "#637f9e", 0.42)
+            scrollbar_color = "#d2e2f2"
+        else:
+            text_color = "#1b2430"
+            subtext_color = "#3d4d60"
+            muted_color = "#546478"
+            text_shadow_color = "#eef5fc"
+            pill_bg = blend("#ffffff", "#dce8f4", 0.68)
+            pill_outline = blend("#8fa9c2", "#ffffff", 0.35)
+            empty_fill = blend("#ffffff", "#dde9f5", 0.56)
+            empty_outline = blend("#8ca8c4", "#ffffff", 0.40)
+            scrollbar_color = "#5d7894"
+    elif is_liquid_glass:
         eff_lum = float(surface_luminance) if surface_luminance is not None else 0.72
         if eff_lum < 0.48:
             text_color = "#f6f9ff"
@@ -730,6 +759,7 @@ def resolve_box_style(
         border_color=base_border_color,
         hover_border_color=hover_border_color,
         hot_border_color=accent_color,
+        border_flow_glow=border_flow_glow,
         text_color=text_color,
         subtext_color=subtext_color,
         muted_color=muted_color,
@@ -751,6 +781,8 @@ def resolve_box_style(
         motion_speed=str(motion_cfg.get("speed", "normal")),
         is_liquid_glass=is_liquid_glass,
         text_shadow_color=text_shadow_color,
+        opacity_percent=opacity_percent,
+        use_real_transparency=use_real_transparency,
     )
 
 
